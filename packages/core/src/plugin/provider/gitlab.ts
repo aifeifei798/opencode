@@ -1,19 +1,22 @@
 import os from "os"
 import { App } from "../../app.js"
-import { Clock, Deferred, Effect, Exit, Option, Schema, Semaphore, Stream } from "effect"
+import { Clock, Deferred, Effect, Equal, Exit, Option, Schema, Semaphore } from "effect"
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http"
-import type { Server, ServerResponse } from "node:http"
+import type { ServerResponse } from "node:http"
 import { define } from "@opencode/plugin/effect/plugin"
 import { Form } from "@opencode/schema/form"
 import type { DiscoveredWorkflowModel } from "gitlab-ai-provider"
-import { Bus } from "../../bus.js"
 import { Credential } from "../../credential.js"
 import { Integration } from "../../integration.js"
 import { IntegrationConnection } from "../../integration/connection.js"
 import { Model } from "../../model.js"
+import { OauthLoopback } from "../../oauth/loopback.js"
 import { OauthCallbackPage } from "../../oauth/page.js"
+import { OauthRedirect } from "../../oauth/redirect.js"
 import { Provider } from "../../provider.js"
 import type { PluginInternal } from "../internal.js"
+import { credentialSettings, metadataSettings } from "./credential-settings.js"
+import { ProviderRefresh } from "./refresh.js"
 
 const providerID = Provider.ID.gitlab
 const integrationID = Integration.ID.make("gitlab")
@@ -54,7 +57,6 @@ export const GitLabPlugin = define({
   id: "opencode.provider.gitlab",
   effect: Effect.fn(function* (ctx) {
     const providers = yield* Provider.Service
-    const bus = yield* Bus.Service
     const http = yield* HttpClient.HttpClient
     const loading = Semaphore.makeUnsafe(1)
     const loaded: {
@@ -70,9 +72,10 @@ export const GitLabPlugin = define({
         ? yield* ctx.integration.connection.resolve(stored).pipe(Effect.orElseSucceed(() => undefined))
         : undefined
       if (!stored || !credential || credential.type === "external") {
+        const changed = loaded.models !== undefined || loaded.connection !== undefined
         loaded.models = undefined
         loaded.connection = undefined
-        return
+        return changed
       }
 
       const provider = yield* providers.get(providerID)
@@ -117,9 +120,11 @@ export const GitLabPlugin = define({
         IntegrationConnection.key(connection) !==
         IntegrationConnection.key(yield* ctx.integration.connection.active(integrationID))
       )
-        return
+        return false
+      const changed = !Equal.equals(remote?.models, loaded.models) || !Equal.equals(connection, loaded.connection)
       loaded.models = remote?.models
       loaded.connection = connection
+      return changed
     })
 
     yield* ctx.integration.transform((editor) => {
@@ -180,38 +185,38 @@ export const GitLabPlugin = define({
                     ` scope (not marked "Confidential"), then set GITLAB_OAUTH_CLIENT_ID to its application ID.`,
                 ),
               )
-            const verifier = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url")
-            const challenge = Buffer.from(
-              yield* Effect.promise(() => crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier))),
-            ).toString("base64url")
+            const { verifier, challenge } = yield* OauthLoopback.pkce()
             const state = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url")
 
-            const callback = yield* Deferred.make<{ code: string; response: ServerResponse }, Error>()
-            const { createServer } = yield* Effect.promise(() => import("node:http"))
-            const server = createServer((request, response) => {
-              const url = new URL(request.url ?? "/", `http://${callbackHost}`)
-              if (request.method !== "GET" || url.pathname !== "/callback") {
-                response.writeHead(404).end()
-                return
-              }
-              const error = callbackError(url.searchParams, state)
-              if (error) {
-                response
-                  .writeHead(400, { "Content-Type": "text/html" })
-                  .end(OauthCallbackPage.error(error, { provider: "GitLab" }))
-                Effect.runSync(Deferred.fail(callback, new Error(error)))
-                return
-              }
-              if (!Effect.runSync(Deferred.succeed(callback, { code: url.searchParams.get("code") ?? "", response })))
-                response.writeHead(409).end("OAuth callback already received")
+            // `response` is the browser's pending callback request; a pasted redirect has none.
+            const callback = yield* Deferred.make<{ code: string; response?: ServerResponse }, Error>()
+            yield* OauthLoopback.listenLoopback({
+              port: callbackPort,
+              host: callbackHost,
+              // GitLab matches redirect_uri exactly, so the port cannot be ephemeral.
+              inUse: (port) =>
+                `GitLab login needs local port ${port}, but it is already in use. Stop the process using that port and try again.`,
+              closeConnections: true,
+              handler: (request, response) => {
+                const url = new URL(request.url ?? "/", `http://${callbackHost}`)
+                if (request.method !== "GET" || url.pathname !== "/callback") {
+                  response.writeHead(404).end()
+                  return
+                }
+                const error = callbackError(url.searchParams, state)
+                if (error) {
+                  response
+                    .writeHead(400, { "Content-Type": "text/html" })
+                    .end(OauthCallbackPage.error(error, { provider: "GitLab" }))
+                  Deferred.doneUnsafe(callback, Exit.fail(new Error(error)))
+                  return
+                }
+                if (
+                  !Deferred.doneUnsafe(callback, Exit.succeed({ code: url.searchParams.get("code") ?? "", response }))
+                )
+                  response.writeHead(409).end("OAuth callback already received")
+              },
             })
-            yield* Effect.addFinalizer(() =>
-              Effect.sync(() => {
-                server.close()
-                server.closeAllConnections()
-              }),
-            )
-            yield* listen(server)
 
             return {
               mode: "auto" as const,
@@ -227,16 +232,7 @@ export const GitLabPlugin = define({
               instructions: "Complete authorization in your browser. This window will close automatically.",
               callback: Effect.gen(function* () {
                 const request = yield* Deferred.await(callback)
-                const respond = (error?: string) =>
-                  Effect.sync(() =>
-                    request.response
-                      .writeHead(error ? 400 : 200, { "Content-Type": "text/html" })
-                      .end(
-                        error
-                          ? OauthCallbackPage.error(error, { provider: "GitLab" })
-                          : OauthCallbackPage.success({ provider: "GitLab" }),
-                      ),
-                  )
+                const respond = (error?: string) => OauthLoopback.answer(request.response, "GitLab", error)
                 return yield* exchange(
                   http,
                   instanceUrl,
@@ -253,15 +249,24 @@ export const GitLabPlugin = define({
                   Effect.tap(() => respond()),
                   Effect.tapError((error) => respond(error.message)),
                   // Bun's server.closeAllConnections() leaves an unanswered callback response pending.
-                  Effect.onInterrupt(() => Effect.sync(() => request.response.destroy())),
+                  Effect.onInterrupt(() => Effect.sync(() => request.response?.destroy())),
                 )
               }),
+              submit: OauthRedirect.submit({ state, callback, received: (code) => ({ code }) }),
             }
           }),
       })
     })
 
+    // An OAuth login pins the instance it was issued against, so requests go there too.
+    const login = yield* credentialSettings(ctx, integrationID, (value) =>
+      value.type === "oauth" ? metadataSettings(value.metadata, ["instanceUrl"]) : {},
+    )
     yield* ctx.provider.transform((editor) => {
+      if (login.settings.instanceUrl && editor.get(providerID))
+        editor.update(providerID, (provider) => {
+          provider.settings = { ...provider.settings, ...login.settings }
+        })
       const item = editor.get(providerID)
       if (!item || !loaded.models?.length) return
       editor.add({
@@ -282,13 +287,9 @@ export const GitLabPlugin = define({
         ],
       })
     })
-    const refresh = () => loading.withPermit(load().pipe(Effect.andThen(ctx.provider.reload())))
-    yield* bus.subscribe(Credential.Event.Switched).pipe(
-      Stream.filter((event) => event.data.integrationID === integrationID),
-      Stream.runForEach(refresh),
-      Effect.forkScoped({ startImmediately: true }),
-    )
-    yield* refresh().pipe(Effect.forkScoped)
+    const refresh = loading.withPermit(ProviderRefresh.reloadIfChanged(load(), ctx.provider.reload()))
+    yield* ProviderRefresh.onSwitch(integrationID, refresh)
+    yield* refresh.pipe(Effect.forkScoped)
 
     yield* ctx.aisdk.hook(
       "sdk",
@@ -318,7 +319,6 @@ export const GitLabPlugin = define({
     yield* ctx.aisdk.hook(
       "language",
       Effect.fn(function* (evt) {
-        if (evt.model.providerID !== Provider.ID.gitlab) return
         const featureFlags =
           typeof evt.options.featureFlags === "object" && evt.options.featureFlags ? evt.options.featureFlags : {}
         const id = evt.model.modelID ?? evt.model.id
@@ -343,6 +343,7 @@ export const GitLabPlugin = define({
           featureFlags,
         })
       }),
+      { providerID: Provider.ID.gitlab },
     )
   }),
 } satisfies PluginInternal.InternalPlugin)
@@ -463,24 +464,4 @@ function callbackError(params: URLSearchParams, state: string) {
   if (params.get("state") !== state) return "Invalid OAuth state"
   if (params.has("error")) return params.get("error_description") || params.get("error") || "Authorization denied"
   return params.get("code")?.trim() ? undefined : "Missing authorization code"
-}
-
-// GitLab matches redirect_uri exactly, so the port cannot be ephemeral.
-function listen(server: Server) {
-  return Effect.callback<void, Error>((resume) => {
-    const onError = (error: Error) => resume(Effect.fail(error))
-    server.once("error", onError)
-    server.listen(callbackPort, callbackHost, () => {
-      server.off("error", onError)
-      resume(Effect.void)
-    })
-  }).pipe(
-    Effect.mapError((cause) =>
-      "code" in cause && cause.code === "EADDRINUSE"
-        ? new Error(
-            `GitLab login needs local port ${callbackPort}, but it is already in use. Stop the process using that port and try again.`,
-          )
-        : cause,
-    ),
-  )
 }
